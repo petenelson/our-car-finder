@@ -28,7 +28,7 @@ from finder import models as M
 from finder.config import load_config
 from finder.deals import Market, record_market, thresholds, update_thresholds
 from finder import sources as S
-from finder.geo import Geo
+from finder.geo import Geo, haversine_miles
 from finder.reliability import Reliability
 from finder.notify import Notifier
 from finder.publish import publish
@@ -163,7 +163,15 @@ def enrich_carscom(cfg, models, db, rows):
             and (not r["year"] or r["year"] >= s["min_year"]) and (not r["mileage"] or r["mileage"] <= s["max_mileage"])
             and r["price"] and s["price_min"] - s["near_miss_margin"] <= r["price"] <= s["price_max"] + s["near_miss_margin"]]
     if todo:
-        log.info("cars.com: opening %d new listing pages for vehicle history (max 60)", len(todo))
+        # Only a few pages are opened per run, so skip cars that are out of range and start with the nearest.
+        geo, zips = Geo(db, s["origin_lat"], s["origin_lon"]), {r["id"]: r["zip"] for r in cc}
+
+        def crow_miles(lid):
+            lat, lon, _ = geo.zip(zips[lid]) if zips[lid] else (None, None, None)
+            return haversine_miles(geo.olat, geo.olon, lat, lon) if lat is not None else s["radius_miles"]
+        near = sorted((crow_miles(i), i, ref) for i, ref in todo)
+        todo = [(i, ref) for mi, i, ref in near if mi <= s["radius_miles"]]
+        log.info("cars.com: %d new listings in range need vehicle history, opening up to 20", len(todo))
         fetched = S.carscom_history(todo)
         now = dt.datetime.now().isoformat()
         db.executemany("INSERT OR REPLACE INTO carscom_history VALUES (?,?,?)",
@@ -193,6 +201,7 @@ def scrape(cfg, models, only, db):
             results.extend(rows)
             status[name] = None if rows else "returned no listings"
         except Exception as e:
+            results.extend(getattr(e, "rows", []))  # keep what a cut-off source did return
             log.error("%s failed: %s", name, e)
             log.debug(traceback.format_exc())
             status[name] = f"{type(e).__name__}: {e}"[:300]

@@ -10,6 +10,7 @@ gets past their bot checks where headless Chromium does not.
 import html as htmlmod
 import json
 import logging
+import random
 import re
 import time
 from urllib.parse import quote, urlencode
@@ -52,7 +53,20 @@ def http():
     return requests.Session(impersonate="chrome")
 
 
+class PartialResults(RuntimeError):
+    """A source was cut off partway. rows holds what it had collected; the run still counts as failed."""
+
+    def __init__(self, msg, rows):
+        super().__init__(msg)
+        self.rows = rows
+
+
 # --- Cars.com ---------------------------------------------------------------
+
+# Cars.com sometimes puts a Cloudflare bot check (HTTP 403) on the whole site for days, even on a run's
+# first request. Pages are fetched slowly to go easy on it, and the scraper stops at the first block.
+CARSCOM_DELAY = (3, 6)  # seconds between pages, picked at random
+
 
 def carscom(cfg, models):
     s, q = cfg["search"], http()
@@ -60,12 +74,17 @@ def carscom(cfg, models):
     band = (cfg["deals"]["market_price_min"], cfg["deals"]["market_price_max"])
     for mdl in models:
         for slug in slugs(mdl.carscom):
-            out += _carscom_model(s, q, mdl, seen, band, slug)
+            try:
+                _carscom_model(s, q, mdl, seen, band, slug, out)
+            except Exception as e:
+                if not out:
+                    raise
+                raise PartialResults(f"stopped at {mdl.make} {mdl.model} after {len(out)} listings: {e}", out) from e
     return out
 
 
-def _carscom_model(s, q, mdl, seen, market_band, slug):
-    out = []
+def _carscom_model(s, q, mdl, seen, market_band, slug, out):
+    """Appends one model's listings to out."""
     for page in range(1, 6):
         params = {
             "makes[]": mdl.make.lower(), "models[]": slug,
@@ -75,6 +94,8 @@ def _carscom_model(s, q, mdl, seen, market_band, slug):
             "year_min": s["min_year"] - 2, "mileage_max": s["max_mileage"] + 40000,
             "page_size": 100, "page": page, "sort": "list_price",
         }
+        if seen or page > 1:
+            time.sleep(random.uniform(*CARSCOM_DELAY))
         r = q.get("https://www.cars.com/shopping/results/?" + urlencode(params), timeout=40)
         r.raise_for_status()
         blobs = re.findall(r'data-vehicle-details="([^"]+)"', r.text)
@@ -98,10 +119,34 @@ def _carscom_model(s, q, mdl, seen, market_band, slug):
             ))
         if new == 0 or len(blobs) < 20:
             break
-    return out
 
 
-def carscom_history(todo, limit=60, delay=1.5):
+def carscom_autocheck(page):
+    """Owners, accidents and title from a Cars.com listing page. {} if it has no AutoCheck section, None if
+    it has one that can't be read. The section comes in more than one layout, so this goes by its wording."""
+    text = re.sub(r"<script.*?</script>|<style.*?</style>|<[^>]+>", " ", page, flags=re.S)
+    text = re.sub(r"\s+", " ", htmlmod.unescape(text))
+    m = re.search(r"(?:Vehicle history report|Reported by Experian AutoCheck)(.{0,600}?)Get the AutoCheck Report", text)
+    if not m:
+        return None if "Get the AutoCheck Report" in text else {}
+    sec, d = m.group(1).lower(), {}
+    if re.search(r"\b(?:1|one) owner\b", sec):
+        d["owners"] = "1"
+    elif re.search(r"\bmultiple owners\b|\b(?:[2-9]|\d\d) owners\b", sec):
+        d["owners"] = "2+"
+    if "no accidents or damage reported" in sec:
+        d["accidents"] = 0
+    elif re.search(r"\baccidents? or damage reported\b", sec):
+        d["accidents"] = "reported"  # no count is given
+    title = re.search(r"\b(clean|salvage|rebuilt|branded|lemon|flood|junk) title\b", sec)
+    if title:
+        d["title_status"] = title.group(1).capitalize()
+    elif re.search(r"\btitle (?:issues?|problems?|brands?) reported\b", sec):
+        d["title_status"] = "Issue reported"
+    return d or None
+
+
+def carscom_history(todo, limit=20):
     """Reads the AutoCheck history box (owners, accidents, title) from Cars.com listing pages.
 
     todo is [(listing id, search page URL)]. Listing pages only load with a search page as the
@@ -110,8 +155,7 @@ def carscom_history(todo, limit=60, delay=1.5):
     """
     q, out = http(), {}
     for n, (lid, ref) in enumerate(todo[:limit]):
-        if n:
-            time.sleep(delay)
+        time.sleep(random.uniform(*CARSCOM_DELAY))
         try:
             r = q.get(f"https://www.cars.com/vehicledetail/{lid}/", headers={"Referer": ref}, timeout=40)
         except Exception as e:
@@ -120,18 +164,10 @@ def carscom_history(todo, limit=60, delay=1.5):
         if r.status_code != 200:
             log.warning("cars.com history: HTTP %s after %d pages, stopping", r.status_code, n)
             break
-        stats = {k.strip().lower(): re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", htmlmod.unescape(v))).strip()
-                 for k, v in re.findall(r'<dt class="stat__label">(.*?)</dt>\s*<dd[^>]*>(.*?)</dd>', r.text, re.S)}
-        d = {}
-        if stats.get("owner"):
-            d["owners"] = "1" if stats["owner"] == "1" else "2+"
-        acc = stats.get("accidents", "")
-        if acc.isdigit():
-            d["accidents"] = int(acc)
-        elif acc:
-            d["accidents"] = "reported"  # AutoCheck shows "Reported" without a count
-        if stats.get("title"):
-            d["title_status"] = stats["title"]
+        d = carscom_autocheck(r.text)
+        if d is None:
+            log.warning("cars.com history: couldn't read the AutoCheck section of %s; the layout may have changed", lid)
+            continue  # not cached, so it's retried
         out[lid] = d
     return out
 
